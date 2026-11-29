@@ -1,241 +1,101 @@
-#!/bin/bash
-#PBS -N Wildcard_job
+#!/usr/bin/env bash
+#PBS -N Wildcard_batch
 #PBS -l select=1:ncpus=5:mem=256gb:scratch_local=450gb
 #PBS -l walltime=48:00:00
 #PBS -v AWS_SHARED_CREDENTIALS_FILE=/storage/brno2/home/mihazivec/.aws/credentials
-
 set -Eeuo pipefail
 IFS=$'\n\t'
+trap 'rc=$?; echo "ERROR: RunAll.sh failed at line ${LINENO} (exit $rc)" >&2; exit "$rc"' ERR
 
-trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]} failed at line ${LINENO} (exit code: ${rc})." >&2; exit "${rc}"' ERR
-
-# ------------------------------------------
-# MODIFY THESE VARIABLES BEFORE EACH RUN
-S3_SUBFOLDER="UNIPA"                 # Folder/prefix in wp3 bucket containing the LAZ files
-
+# --------------------------- USER SETTINGS ---------------------------------
+S3_SUBFOLDER="UNITO"
 NOFELEMENTS="10"
-VOXELSIZE="0.2"                      # meters
-
-# Coordinate mode for every site in this batch:
-#   LOCAL       = aligned local Cartesian X/Y coordinates in metres; no CRS
-#   EPSG:<code> = georeferenced data (for example EPSG:3035)
-# Change this setting between batches when your source collection contains
-# both local-coordinate and georeferenced groups.
-COORDINATES="EPSG:3035"
-
-# Optional hard ceiling in metres above ground after height normalization.
-# Points with normalized Z greater than this value are removed from the
-# scratch working cloud before CHM generation and downstream metrics.
-# Leave empty to disable the hard height cutoff.
+VOXELSIZE="0.2"
 MAX_NORMALIZED_HEIGHT=""
-
-# ---- SITE_ID DERIVATION (EDIT IF NEEDED) ----
-# This preserves the same SITE_ID derivation used by the original script.
-# With ".laz" as the marker, SITE_ID is simply the LAZ filename without .laz.
-SITE_ID_STRIP_MARKER=".laz"
-echo "${SITE_ID_STRIP_MARKER}"
-# --------------------------------------------
-
-# Normalize and validate the coordinate setting before downloading any data.
-COORDINATES="$(printf '%s' "$COORDINATES" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-COORDINATES_UPPER="${COORDINATES^^}"
-if [ "$COORDINATES_UPPER" = "LOCAL" ]; then
-  COORDINATES="LOCAL"
-  COORDINATE_MODE="LOCAL metric Cartesian coordinates (no CRS)"
-elif [[ "$COORDINATES_UPPER" =~ ^EPSG:([0-9]+)$ ]]; then
-  COORDINATES="EPSG:${BASH_REMATCH[1]}"
-  COORDINATE_MODE="georeferenced ($COORDINATES)"
-else
-  echo "ERROR: COORDINATES must be LOCAL or EPSG:<code>; got: '$COORDINATES'" >&2
-  exit 2
-fi
-
-# Base directory
-BASEDIR="/storage/brno2/home/mihazivec/WildcardWP3"
-
-# s5cmd configuration
+# WILDCARD_MANUAL_EPSG_PATCH_V1: optional authoritative CRS; empty = original LAS CRS.
+MANUAL_EPSG=""   # e.g. "5514" or "EPSG:5514"; SET only if verified.
+POLYGON_S3_SUBDIR="polygon"          # Or e.g. polygons/Marashka_chuka_04
+POLYGON_SHP_FILENAME=""               # Optional ONE explicit polygon for all files; otherwise auto.
+SITE_ID_OVERRIDE=""                   # Optional constant site_id override (usually leave empty).
+SITE_ID_STRIP_MARKER=""          # Derive site_id from LAZ filename.
+POLYGON_MATCH_DROP_SUFFIX="_ULS"     # Fallback after exact stem / site_id.
+# Optional per-file composite-feature mapping; applies to any provider.
+# Format: ["LAS_stem"]="polygon_filename.shp|feature_id".
+declare -A POLYGON_FEATURE_MAP=(
+  ["NPS__20__Spicnik__1__ULS"]="NPS__20__Spicnik_ULS_CHM_split.shp|1"
+  ["NPS__20__Spicnik__2__ULS"]="NPS__20__Spicnik_ULS_CHM_split.shp|2"
+)
+# ---------------------------------------------------------------------------
+BASEDIR="${WILDCARD_BASEDIR:-/storage/brno2/home/mihazivec/Wildcard_v2}"
 S5_PROFILE="s3cmd_access"
 S5_ENDPOINT="https://s3.cl4.du.cesnet.cz"
 S3_BUCKET="wp3"
-
 s5() { s5cmd --profile "$S5_PROFILE" --endpoint-url="$S5_ENDPOINT" "$@"; }
-
-# ---- Preconditions ----
-command -v s5cmd >/dev/null 2>&1 || { echo "ERROR: s5cmd not found in PATH." >&2; exit 127; }
-[ -d "$BASEDIR" ] || { echo "ERROR: BASEDIR does not exist: $BASEDIR" >&2; exit 2; }
-
-PIPELINE="$BASEDIR/WildcardPipeline.sh"
-[ -f "$PIPELINE" ] || { echo "ERROR: Pipeline script not found: $PIPELINE" >&2; exit 2; }
-chmod +x "$PIPELINE"
-
-echo "SCRATCHDIR=${SCRATCHDIR-<unset>}"
-echo "TMPDIR=${TMPDIR-<unset>}"
-
-cd "$BASEDIR"
-
-FILEBASE="${S3_SUBFOLDER%/}"
-LOCAL_TARGET_DIR="$BASEDIR/Data/$FILEBASE"
-LOCAL_POLYGON_DIR="$LOCAL_TARGET_DIR/polygons"
-POLY_PREFIX="s3://$S3_BUCKET/${S3_SUBFOLDER%/}/polygons"
-
-mkdir -p "$LOCAL_TARGET_DIR" "$LOCAL_POLYGON_DIR"
-
-if [ -n "$MAX_NORMALIZED_HEIGHT" ]; then
-  HEIGHT_CUTOFF_LABEL="$MAX_NORMALIZED_HEIGHT m above ground"
-else
-  HEIGHT_CUTOFF_LABEL="disabled"
-fi
-
-echo "Batch input:"
-echo "  LAZ folder : s3://$S3_BUCKET/${S3_SUBFOLDER%/}/"
-echo "  polygons   : $POLY_PREFIX/"
-echo "  Params     : NOFELEMENTS=$NOFELEMENTS, VOXELSIZE=$VOXELSIZE"
-echo "  Coordinates: $COORDINATE_MODE"
-echo "  Max normalized height: $HEIGHT_CUTOFF_LABEL"
-echo
-
-# ---- Find every LAZ file in the selected S3 folder ----
-# s5cmd ls output ends with the S3 object path, so awk extracts the last field.
-echo "Finding LAZ files: s3://$S3_BUCKET/${S3_SUBFOLDER%/}/*.laz"
-LAZ_LISTING="$(s5 ls "s3://$S3_BUCKET/${S3_SUBFOLDER%/}/*.laz" || true)"
-
+command -v s5cmd >/dev/null || { echo 'ERROR: s5cmd is not available' >&2; exit 127; }
+[[ -f "$BASEDIR/WildcardPipeline.sh" ]] || { echo 'ERROR: Pipeline script is missing' >&2; exit 2; }
+source "$BASEDIR/Code/S3PolygonMatch.sh"
+if [[ ! "$NOFELEMENTS" =~ ^[0-9]+$ || "$NOFELEMENTS" -lt 1 ]]; then echo 'ERROR: invalid NOFELEMENTS' >&2; exit 2; fi
+POLYGON_REMOTE_PREFIX="s3://$S3_BUCKET/${S3_SUBFOLDER%/}/${POLYGON_S3_SUBDIR#/}"
+TARGET_DIR="$BASEDIR/Data/${S3_SUBFOLDER%/}"
+mkdir -p "$TARGET_DIR"
+wildcard_list_polygons
+laz_listing="$(s5 ls "s3://$S3_BUCKET/${S3_SUBFOLDER%/}/*.laz" || true)"
+las_listing="$(s5 ls "s3://$S3_BUCKET/${S3_SUBFOLDER%/}/*.las" || true)"
+# Resolve discovered objects to full S3 URIs before passing them to s5cmd cp.
+# Some s5cmd endpoints return bare filenames instead of full s3:// URLs.
 mapfile -t S3_LAZ_PATHS < <(
-  printf '%s\n' "$LAZ_LISTING" | awk 'NF {print $NF}' | sort
+  printf '%s\n%s\n' "$laz_listing" "$las_listing" | awk 'NF {print $NF}' |
+  while IFS= read -r object; do
+    [[ "${object,,}" == *.laz || "${object,,}" == *.las ]] || continue
+    wildcard_s3_object_uri "s3://$S3_BUCKET/${S3_SUBFOLDER%/}" "$object"
+    printf '\n'
+  done | sort -u
 )
-
-if [ "${#S3_LAZ_PATHS[@]}" -eq 0 ]; then
-  echo "ERROR: No .laz files found under s3://$S3_BUCKET/${S3_SUBFOLDER%/}/" >&2
-  exit 2
-fi
-
-echo "Found ${#S3_LAZ_PATHS[@]} LAZ file(s)."
-echo
-
-PROCESSED=0
-FAILED=0
-SKIPPED=0
-FAILED_FILES=()
-SKIPPED_FILES=()
-
-# ---- Process all LAZ files sequentially ----
-for S3_LAZ_PATH in "${S3_LAZ_PATHS[@]}"; do
-  S3_FILENAME="$(basename "$S3_LAZ_PATH")"
-  FILE_STEM="${S3_FILENAME%.laz}"
-  S3_PATH_REL="${S3_SUBFOLDER%/}/$S3_FILENAME"
-
-  # Matching polygon has exactly the same base name as the LAZ file.
-  POLYGON_SHP_FILENAME="${FILE_STEM}.shp"
-  REMOTE_POLYGON_BASE="$POLY_PREFIX/$FILE_STEM"
-
-  # Preserve the original SITE_ID logic.
-  SITE_ID="${S3_FILENAME%%${SITE_ID_STRIP_MARKER}*}"
-
-  LOCAL_TARGET_PATH="$LOCAL_TARGET_DIR/$S3_FILENAME"
-  POLYGON_PATH="$LOCAL_POLYGON_DIR/$POLYGON_SHP_FILENAME"
-
-  echo "============================================================"
-  echo "Processing: $S3_FILENAME"
-  echo "  LAZ      : s3://$S3_BUCKET/$S3_PATH_REL"
-  echo "  polygon  : ${REMOTE_POLYGON_BASE}.shp"
-  echo "  SITE_ID  : $SITE_ID"
-  echo "  CRS mode : $COORDINATES"
-  echo "============================================================"
-
-  # ---- Verify matching polygon exists ----
-  if ! s5 ls "${REMOTE_POLYGON_BASE}.shp" >/dev/null 2>&1; then
-    echo "WARNING: Matching polygon not found; skipping this LAZ:" >&2
-    echo "  ${REMOTE_POLYGON_BASE}.shp" >&2
-    SKIPPED=$((SKIPPED + 1))
-    SKIPPED_FILES+=("$S3_FILENAME")
-    echo
-    continue
+if ((${#S3_LAZ_PATHS[@]} == 0)); then echo 'ERROR: No LAS/LAZ objects found in selected S3 folder' >&2; exit 2; fi
+DEFAULT_POLYGON_SHP_FILENAME="$POLYGON_SHP_FILENAME"
+PROCESSED=0; FAILED=0; SKIPPED=0
+FAILED_FILES=(); SKIPPED_FILES=()
+echo "Batch: ${#S3_LAZ_PATHS[@]} LAS/LAZ objects; polygon index: ${#S3_POLYGON_FILES[@]} entries"
+for S3_LAZ in "${S3_LAZ_PATHS[@]}"; do
+  S3_FILENAME="${S3_LAZ##*/}"
+  FILE_STEM="${S3_FILENAME%.*}"
+  # Restore defaults for each site to avoid carrying a previous site's choice.
+  POLYGON_SHP_FILENAME="$DEFAULT_POLYGON_SHP_FILENAME"
+  POLYGON_FEATURE_ID=""
+  if [[ -n "${POLYGON_FEATURE_MAP[$FILE_STEM]-}" ]]; then
+    IFS='|' read -r POLYGON_SHP_FILENAME POLYGON_FEATURE_ID <<< "${POLYGON_FEATURE_MAP[$FILE_STEM]}"
+    if [[ -z "$POLYGON_SHP_FILENAME" || -z "$POLYGON_FEATURE_ID" ]]; then
+      FAILED=$((FAILED + 1)); FAILED_FILES+=("$S3_FILENAME (invalid polygon feature mapping)"); continue
+    fi
   fi
-
-  # ---- Download LAZ ----
-  echo "Downloading LAZ -> $LOCAL_TARGET_PATH"
-  if ! s5 cp "s3://$S3_BUCKET/$S3_PATH_REL" "$LOCAL_TARGET_PATH"; then
-    echo "ERROR: Failed to download LAZ: $S3_FILENAME" >&2
-    FAILED=$((FAILED + 1))
-    FAILED_FILES+=("$S3_FILENAME (LAZ download failed)")
-    echo
-    continue
+  SITE_ID="$(wildcard_derive_site_id "$FILE_STEM")"
+  echo "========== $S3_FILENAME | SITE_ID=$SITE_ID =========="
+  if [[ -z "$SITE_ID" ]]; then FAILED=$((FAILED + 1)); FAILED_FILES+=("$S3_FILENAME (empty SITE_ID)"); continue; fi
+  if ! POLYGON_S3="$(wildcard_select_polygon "$FILE_STEM" "$SITE_ID")"; then
+    SKIPPED=$((SKIPPED + 1)); SKIPPED_FILES+=("$S3_FILENAME (polygon absent or ambiguous)"); continue
   fi
-
-  # ---- Download matching polygon and all available shapefile sidecars ----
-  # This fetches e.g. .shp, .shx, .dbf, .prj, .cpg with the same base name.
-  # Remove cached sidecars for this exact polygon first. This is important when
-  # a local-coordinate shapefile has no .prj: a stale .prj from an older copy
-  # must not be mistaken for current CRS metadata.
-  shopt -s nullglob
-  OLD_POLYGON_SIDECARS=("$LOCAL_POLYGON_DIR/$FILE_STEM".*)
-  if [ "${#OLD_POLYGON_SIDECARS[@]}" -gt 0 ]; then
-    rm -f -- "${OLD_POLYGON_SIDECARS[@]}"
+  TARGET_LAZ="$TARGET_DIR/$S3_FILENAME"
+  if ! s5 cp "$S3_LAZ" "$TARGET_LAZ"; then FAILED=$((FAILED + 1)); FAILED_FILES+=("$S3_FILENAME (download)"); continue; fi
+  POLY_FOLDER="$TARGET_DIR/polygons/.matched_$FILE_STEM"
+  if ! POLY_PATH="$(wildcard_fetch_polygon "$POLYGON_S3" "$POLY_FOLDER")"; then FAILED=$((FAILED + 1)); FAILED_FILES+=("$S3_FILENAME (shapefile download/incomplete)"); continue; fi
+  # Generic XY check for every polygon, with optional composite-feature selection.
+  POLY_PREP_DIR="$POLY_FOLDER/_prepared_2d"
+  POLY_PREP_NAME="${FILE_STEM}_2d.shp"
+  mkdir -p "$POLY_PREP_DIR"
+  LIDR_IMAGE="${WILDCARD_LIDR_IMAGE:-/storage/brno2/home/krucek/bluecat/singularity_img/lidr.img}"
+  if ! singularity exec -B "$POLY_FOLDER:/poly" -B "$BASEDIR/Code:/scripts:ro" "$LIDR_IMAGE" Rscript /scripts/PreparePolygon2D.R "/poly/$(basename "$POLY_PATH")" "/poly/_prepared_2d/$POLY_PREP_NAME" "$POLYGON_FEATURE_ID"; then
+    FAILED=$((FAILED + 1)); FAILED_FILES+=("$S3_FILENAME (polygon feature/2D preparation)"); continue
   fi
-  shopt -u nullglob
-  echo "Downloading polygon files -> $LOCAL_POLYGON_DIR"
-  if ! s5 cp "${REMOTE_POLYGON_BASE}.*" "$LOCAL_POLYGON_DIR/"; then
-    echo "ERROR: Failed to download polygon files for: $S3_FILENAME" >&2
-    FAILED=$((FAILED + 1))
-    FAILED_FILES+=("$S3_FILENAME (polygon download failed)")
-    echo
-    continue
-  fi
-
-  if [ ! -f "$POLYGON_PATH" ]; then
-    echo "ERROR: Expected local polygon was not produced: $POLYGON_PATH" >&2
-    FAILED=$((FAILED + 1))
-    FAILED_FILES+=("$S3_FILENAME (local .shp missing)")
-    echo
-    continue
-  fi
-
-  echo "Using polygon shapefile: $POLYGON_PATH"
-  echo
-
-  # ---- Run pipeline ----
-  if "$PIPELINE" \
-    "$LOCAL_TARGET_PATH" \
-    "$POLYGON_PATH" \
-    "$NOFELEMENTS" \
-    "$VOXELSIZE" \
-    "$SITE_ID" \
-    "$COORDINATES" \
-    "$MAX_NORMALIZED_HEIGHT"; then
-
-    PROCESSED=$((PROCESSED + 1))
-    echo
-    echo "SUCCESS: $S3_FILENAME"
+  if [[ -s "$POLY_PREP_DIR/$POLY_PREP_NAME" ]]; then POLY_PATH="$POLY_PREP_DIR/$POLY_PREP_NAME"; fi
+  if "$BASEDIR/WildcardPipeline.sh" "$TARGET_LAZ" "$POLY_PATH" "$NOFELEMENTS" "$VOXELSIZE" "$SITE_ID" "$MAX_NORMALIZED_HEIGHT" "$MANUAL_EPSG"; then
+    PROCESSED=$((PROCESSED + 1)); echo "SUCCESS: $S3_FILENAME"
   else
-    rc=$?
-    FAILED=$((FAILED + 1))
-    FAILED_FILES+=("$S3_FILENAME (pipeline exit code $rc)")
-    echo
-    echo "ERROR: Pipeline failed for $S3_FILENAME with exit code $rc; continuing with next file." >&2
+    rc=$?; FAILED=$((FAILED + 1)); FAILED_FILES+=("$S3_FILENAME (pipeline exit $rc)")
+    echo "ERROR: $S3_FILENAME failed with status $rc; continuing batch" >&2
   fi
-
-  echo
 done
-
-# ---- Batch summary ----
-echo "============================================================"
-echo "Batch complete"
-echo "  Successful : $PROCESSED"
-echo "  Failed     : $FAILED"
-echo "  Skipped    : $SKIPPED"
-echo "  Total      : ${#S3_LAZ_PATHS[@]}"
-echo "============================================================"
-
-if [ "${#FAILED_FILES[@]}" -gt 0 ]; then
-  echo "Failed files:"
-  printf '  - %s\n' "${FAILED_FILES[@]}"
-fi
-
-if [ "${#SKIPPED_FILES[@]}" -gt 0 ]; then
-  echo "Skipped files (matching .shp not found):"
-  printf '  - %s\n' "${SKIPPED_FILES[@]}"
-fi
-
-# Return non-zero if anything actually failed. Missing polygons are reported as skipped.
-if [ "$FAILED" -gt 0 ]; then
-  exit 1
-fi
+printf '\nBatch results: successful=%d failed=%d skipped=%d total=%d\n' "$PROCESSED" "$FAILED" "$SKIPPED" "${#S3_LAZ_PATHS[@]}"
+if ((${#FAILED_FILES[@]})); then printf 'FAILED: %s\n' "${FAILED_FILES[@]}"; fi
+if ((${#SKIPPED_FILES[@]})); then printf 'SKIPPED: %s\n' "${SKIPPED_FILES[@]}"; fi
+# Both failed and missing sites are non-successful: do not report a green batch.
+if ((FAILED > 0 || SKIPPED > 0)); then exit 1; fi
